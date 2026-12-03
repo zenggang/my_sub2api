@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -39,6 +40,69 @@ func excerptGroupsTestInput(t *testing.T, userID int64, text string) ContentMode
 	return ContentModerationCheckInput{
 		UserID: userID, APIKeyID: 9, Protocol: ContentModerationProtocolOpenAIChat,
 		Endpoint: "/v1/chat/completions", Body: body,
+	}
+}
+
+func TestContentModerationExcerptGroupsCoexistWithExcludedAccounts(t *testing.T) {
+	for _, mode := range []string{ContentModerationModePreBlock, ContentModerationModeObserve, ContentModerationModeLocalRecord} {
+		t.Run(mode, func(t *testing.T) {
+			var calls atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				_ = json.NewEncoder(w).Encode(moderationAPIResponse{Results: []moderationAPIResult{{}}})
+			}))
+			defer server.Close()
+			cfg := defaultContentModerationConfig()
+			cfg.Enabled, cfg.ChineseOnly, cfg.RecordNonHits, cfg.PreHashCheckEnabled = true, true, true, true
+			cfg.Mode, cfg.BaseURL, cfg.APIKeys = mode, server.URL, []string{"sk-test"}
+			cfg.ExcludedAccountIDs = []int64{101}
+			cfg.ExcerptGroups = []ContentModerationExcerptGroup{{Name: "扩展组", MaxChars: 800, UserIDs: []int64{33}}}
+			svc, _, _ := excerptGroupsTestService(t, cfg)
+			svc.httpClient = server.Client()
+			hashCache := &contentModerationTestHashCache{}
+			svc.hashCache = hashCache
+			text := strings.Repeat("a", 600) + "中" + strings.Repeat("b", 300)
+			input := excerptGroupsTestInput(t, 33, text)
+			input.AccountID = 101
+
+			decision, err := svc.Check(context.Background(), input)
+			require.NoError(t, err)
+			require.True(t, decision.Allowed)
+			require.Empty(t, svc.asyncQueue)
+			require.Empty(t, hashCache.snapshotChecked())
+			require.Zero(t, calls.Load())
+
+			// 非豁免账号仍按认证用户的 800 字符范围判断，不能退回默认 500 字符。
+			input.AccountID = 102
+			decision, err = svc.Check(context.Background(), input)
+			require.NoError(t, err)
+			require.True(t, decision.Allowed)
+			require.Len(t, svc.asyncQueue, 1)
+			task := <-svc.asyncQueue
+			require.Equal(t, "扩展组", task.input.excerptGroupName)
+			require.Equal(t, 800, task.input.excerptLimitRunes)
+			if task.log != nil {
+				require.Equal(t, trimRunes(text, 800), task.log.InputExcerpt)
+			}
+			if mode == ContentModerationModePreBlock {
+				require.EqualValues(t, 1, calls.Load())
+			} else {
+				require.Zero(t, calls.Load())
+			}
+			if mode == ContentModerationModeLocalRecord {
+				require.Empty(t, hashCache.snapshotChecked())
+				require.Equal(t, ContentModerationActionLocalRecord, task.log.Action)
+			} else {
+				require.Len(t, hashCache.snapshotChecked(), 1)
+			}
+
+			// 同一非豁免账号上的其他用户仍受默认摘要范围约束。
+			input.UserID = 34
+			decision, err = svc.Check(context.Background(), input)
+			require.NoError(t, err)
+			require.True(t, decision.Allowed)
+			require.Empty(t, svc.asyncQueue)
+		})
 	}
 }
 

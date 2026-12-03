@@ -55,7 +55,7 @@ func (r *pauseChangingGroupAccounts) ListSchedulableByGroupIDAndPlatform(ctx con
 	}
 	var result []Account
 	for _, a := range accounts {
-		if a.Platform == platform && openAIStickyAccountMatchesGroup(&a, &gid) {
+		if a.Platform == platform && a.matchesSchedulingGroup(&gid) {
 			result = append(result, a)
 		}
 	}
