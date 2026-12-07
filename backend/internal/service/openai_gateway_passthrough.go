@@ -750,6 +750,9 @@ func shouldFailoverOpenAIPassthroughResponse(account *Account, statusCode int, r
 	if isOpenAIContextWindowError("", responseBody) {
 		return false
 	}
+	if statusCode == http.StatusUnauthorized && isOpenAIAuthWrappedCapacityError("", responseBody) {
+		return true
+	}
 	if isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
 		return true
 	}
@@ -1510,6 +1513,9 @@ func openAIStreamFailedEventErrorCode(payload []byte) string {
 // 上游在容量紧张时会把请求丢进降载路径：HTTP 200 之后立刻推 event: error
 // （code=server_is_overloaded / slow_down）并以 response.failed 收尾。
 func isOpenAIUpstreamCapacityShedEvent(payload []byte) bool {
+	if isOpenAIAuthWrappedCapacityError("", payload) {
+		return true
+	}
 	switch openAIStreamFailedEventErrorCode(payload) {
 	case "server_is_overloaded", "slow_down":
 		return true
@@ -1607,6 +1613,23 @@ func sanitizeOpenAICapacityShedErrorCodeForClient(payload []byte) ([]byte, bool)
 		}
 		updated = next
 		changed = true
+		if isOpenAIAuthWrappedCapacityError("", payload) {
+			// 流已输出时不能重放；也不能把容量故障继续标成认证失败发给客户端。
+			next, err = sjson.SetBytes(updated, parent+".type", "server_error")
+			if err != nil {
+				return payload, false
+			}
+			updated = next
+			for _, field := range []string{"status", "status_code"} {
+				if gjson.GetBytes(updated, parent+"."+field).Exists() {
+					next, err = sjson.SetBytes(updated, parent+"."+field, http.StatusServiceUnavailable)
+					if err != nil {
+						return payload, false
+					}
+					updated = next
+				}
+			}
+		}
 	}
 	return updated, changed
 }
@@ -1627,6 +1650,9 @@ var openAIStreamErrorStatusPaths = []string{
 func openAIStreamFailedEventSemanticStatus(payload []byte, message string) int {
 	if isOpenAIContextWindowError(message, payload) {
 		return http.StatusBadRequest
+	}
+	if isOpenAIAuthWrappedCapacityError(message, payload) {
+		return http.StatusServiceUnavailable
 	}
 
 	code := openAIStreamFailedEventErrorCode(payload)
@@ -1681,6 +1707,9 @@ func openAIStreamFailureStatus(payload []byte, message string) int {
 // permission_error/forbidden/access denied for request-scoped policy failures.
 func openAIStreamCredentialAuthFailure(payload []byte) bool {
 	if len(bytes.TrimSpace(payload)) == 0 || !gjson.ValidBytes(payload) {
+		return false
+	}
+	if isOpenAIAuthWrappedCapacityError("", payload) {
 		return false
 	}
 	for _, path := range openAIStreamErrorStatusPaths {

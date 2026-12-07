@@ -1,0 +1,23 @@
+purpose:
+  stands_in_for: OpenAI Codex Responses upstream returning a concurrency 503 inside HTTP 401.
+  unblocks: Verify request-local retries, failover, final 503, and unchanged credential-failure handling without live credentials.
+assumptions:
+  - id: observed-auth-wrapped-capacity-envelope
+    status: supported
+    claim: The observed provider response can use HTTP 401 and authentication_error with a null code and a message containing a nested 503 Too many concurrent requests error.
+    reason: This exact response shape was observed in upstream error records; it does not establish the provider's concurrency threshold or recovery time.
+    verification: The local fixture reproduces the sanitized error envelope observed on 2026-12-07. Account labels and success responses are synthetic. No provider workspace mock was retrieved.
+    source: backend/internal/service/openai_auth_wrapped_capacity_test.go; postman/mocks/openai-auth-wrapped-capacity/default.js
+    updated_at: "2026-12-07"
+  - id: gateway-treats-wrapper-as-request-capacity
+    status: supported
+    claim: Native and passthrough Responses requests retry the capacity wrapper without disabling the account, recover on the same or next account, and return 503 on exhaustion.
+    reason: All eight local scenarios passed through the real gateway handler and HTTP transport; only the upstream address and account repository were replaced with local fixtures.
+    verification: On 2026-12-07, TestOpenAIAuthWrappedCapacityPostmanSimulation passed native and passthrough same-account recovery, retry exhaustion with account switching, single-account exhaustion returning 503, and genuine OAuth 401 cooldown. The simulation recorded 26 model POST requests, including 20 synthetic HTTP 401 responses and six successful HTTP 200 responses. Capacity scenarios did not write temporary pauses, account errors or quota cooldowns. This does not establish real upstream recovery probabilities.
+    source: backend/internal/handler/openai_auth_wrapped_capacity_simulation_test.go; postman/mocks/openai-auth-wrapped-capacity/default.js
+    updated_at: "2026-12-07"
+fingerprints:
+  - id: local-fork-base
+    date: "2026-12-07"
+    commit: 3e84ec4e41b8b31ca815bdc881f82b3efbb8bc60
+    cli: Postman 1.73.0

@@ -122,6 +122,9 @@ func isOpenAITransientProcessingError(upstreamStatusCode int, upstreamMsg string
 	if upstreamStatusCode < http.StatusBadRequest {
 		return false
 	}
+	if isOpenAIAuthWrappedCapacityError(upstreamMsg, upstreamBody) {
+		return true
+	}
 
 	hasOpenAIServerOverloadedCode := func(payload []byte) bool {
 		code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.code").String()))
@@ -189,8 +192,43 @@ func isOpenAICapacityShedMessage(text string) bool {
 		strings.Contains(lower, "servers are currently overloaded")
 }
 
+// OpenAI 有时将认证依赖的并发 503 包装成 authentication_error / HTTP 401。
+// 只识别已观测的完整内层错误；显式凭据错误码和请求回显不能解除认证保护。
+func isOpenAIAuthWrappedCapacityError(upstreamMsg string, body []byte) bool {
+	if openAIStreamFailedEventErrorCode(body) != "" {
+		return false
+	}
+	messages := []string{
+		gjson.GetBytes(body, "error.message").String(),
+		gjson.GetBytes(body, "response.error.message").String(),
+	}
+	if !gjson.ValidBytes(body) {
+		messages = append(messages, upstreamMsg, string(body))
+	}
+	const prefix = "authentication failed (status=503):"
+	for _, message := range messages {
+		message = strings.TrimSpace(message)
+		if !strings.HasPrefix(strings.ToLower(message), prefix) {
+			continue
+		}
+		nested := strings.TrimSpace(message[len(prefix):])
+		if gjson.Valid(nested) && strings.EqualFold(strings.TrimSpace(gjson.Get(nested, "error").String()), "Too many concurrent requests") {
+			return true
+		}
+	}
+	return false
+}
+
+func effectiveOpenAIUpstreamErrorStatus(statusCode int, upstreamMsg string, body []byte) int {
+	if statusCode == http.StatusUnauthorized && isOpenAIAuthWrappedCapacityError(upstreamMsg, body) {
+		return http.StatusServiceUnavailable
+	}
+	return statusCode
+}
+
 func isOpenAIRequestScopedCapacityShed(upstreamMsg string, upstreamBody []byte) bool {
-	return isOpenAIUpstreamCapacityShedEvent(upstreamBody) ||
+	return isOpenAIAuthWrappedCapacityError(upstreamMsg, upstreamBody) ||
+		isOpenAIUpstreamCapacityShedEvent(upstreamBody) ||
 		isOpenAICapacityShedMessage(upstreamMsg) ||
 		(!gjson.ValidBytes(upstreamBody) && isOpenAICapacityShedMessage(string(upstreamBody)))
 }
@@ -387,6 +425,8 @@ func newOpenAIUpstreamFailoverError(
 	upstreamMsg string,
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
+	// 原始 HTTP 状态仍由调用点写入 Ops；重试和设备证明保护使用真实故障语义。
+	statusCode = effectiveOpenAIUpstreamErrorStatus(statusCode, upstreamMsg, responseBody)
 	requestScopedCapacity := isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody)
 	failoverErr := &UpstreamFailoverError{
 		StatusCode:             statusCode,

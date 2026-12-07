@@ -1,0 +1,6 @@
+simulation: openai-auth-wrapped-capacity
+routing: path
+mocks:
+  - name: Codex upstream
+    routeKey: codex
+    path: postman/mocks/openai-auth-wrapped-capacity/config.yaml
