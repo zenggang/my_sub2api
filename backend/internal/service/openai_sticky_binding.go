@@ -47,6 +47,13 @@ func PrepareOpenAIStickyRequest(c *gin.Context, protocol string) {
 }
 
 func attachOpenAIStickyRequestIdentity(c *gin.Context, seed, hash string) {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(seed)))
+	_, err := uuid.Parse(strings.TrimSpace(seed))
+	// 首版只开放显式 UUID 会话头；长度、User-Agent 都不能当成严格用户隔离证明。
+	attachOpenAIStickyRequestHashes(c, hash, hex.EncodeToString(sum[:]), err == nil && explicitOpenAIHeaderSessionID(c) != "")
+}
+
+func attachOpenAIStickyRequestHashes(c *gin.Context, hash, fingerprint string, supported bool) {
 	if c == nil || c.Request == nil {
 		return
 	}
@@ -58,12 +65,9 @@ func attachOpenAIStickyRequestIdentity(c *gin.Context, seed, hash string) {
 	md.mu.Lock()
 	defer md.mu.Unlock()
 	md.Hash = hash
-	sum := sha256.Sum256([]byte(strings.TrimSpace(seed)))
-	md.Fingerprint = hex.EncodeToString(sum[:])
+	md.Fingerprint = fingerprint
 	md.LegacyHash = md.Fingerprint
-	_, err := uuid.Parse(strings.TrimSpace(seed))
-	// 首版只开放显式 UUID 会话头；长度、User-Agent 都不能当成严格用户隔离证明。
-	md.Supported = err == nil && explicitOpenAIHeaderSessionID(c) != ""
+	md.Supported = supported
 }
 
 func stickyRequestMetadata(ctx context.Context) *openAIStickyRequestMetadata {

@@ -65,6 +65,42 @@ func TestOpenAIAuthWrappedCapacityClassification(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, effectiveOpenAIUpstreamErrorStatus(http.StatusForbidden, "", []byte(matching)))
 }
 
+func TestOpenAIAuthWrappedCapacitySanitizationStripsRetryDelay(t *testing.T) {
+	for _, nested := range []bool{false, true} {
+		name := "error"
+		errorPath := "error"
+		payload := map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type": "authentication_error", "message": authWrappedCapacityMessage,
+				"status": http.StatusUnauthorized, "status_code": http.StatusUnauthorized,
+				"headers":     map[string]any{"Retry-After": "326", "x-request-id": "fixture-request"},
+				"retry_after": 326, "retry_after_ms": 326000, "resets_at": 123, "resets_in_seconds": 326,
+			},
+		}
+		if nested {
+			name = "response_failed"
+			errorPath = "response.error"
+			payload = map[string]any{"type": "response.failed", "response": map[string]any{"error": payload["error"]}}
+		}
+		t.Run(name, func(t *testing.T) {
+			body, err := json.Marshal(payload)
+			require.NoError(t, err)
+			out, changed := sanitizeOpenAICapacityShedErrorCodeForClient(body)
+			require.True(t, changed)
+			require.Equal(t, "server_error", gjson.GetBytes(out, errorPath+".code").String())
+			require.Equal(t, "server_error", gjson.GetBytes(out, errorPath+".type").String())
+			require.Equal(t, int64(http.StatusServiceUnavailable), gjson.GetBytes(out, errorPath+".status").Int())
+			require.Equal(t, int64(http.StatusServiceUnavailable), gjson.GetBytes(out, errorPath+".status_code").Int())
+			require.Equal(t, authWrappedCapacityMessage, gjson.GetBytes(out, errorPath+".message").String())
+			require.Equal(t, "fixture-request", gjson.GetBytes(out, errorPath+".headers.x-request-id").String())
+			for _, field := range []string{"headers.Retry-After", "retry_after", "retry_after_ms", "resets_at", "resets_in_seconds"} {
+				require.False(t, gjson.GetBytes(out, errorPath+"."+field).Exists(), field)
+			}
+		})
+	}
+}
+
 func TestOpenAIAuthWrappedCapacityPreservesSchedulingAndToken(t *testing.T) {
 	for _, gatewayPath := range []bool{false, true} {
 		name := "rate_limit"
