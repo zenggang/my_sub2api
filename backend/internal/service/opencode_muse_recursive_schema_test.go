@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -24,10 +25,157 @@ func TestMuseRecursiveToolSchemaExpand(t *testing.T) {
 		require.NotContains(t, schema.Raw, `"$defs"`)
 		require.Equal(t, "string", schema.Get("properties.node.properties.name.type").String())
 		require.Equal(t, "string", schema.Get("properties.node.properties.children.items.properties.name.type").String())
-		require.Equal(t, "object", schema.Get("properties.node.properties.children.items.properties.children.items.type").String())
-		require.Equal(t, "{}", schema.Get("properties.node.properties.children.items.properties.children.items.properties.children.items").Raw)
+		require.JSONEq(t, `{"type":"object"}`, schema.Get("properties.node.properties.children.items.properties.children.items").Raw)
 	}
 	require.Equal(t, `{"type":"object","properties":{}}`, gjson.GetBytes(got, "tools.1.parameters").Raw)
+}
+
+func museNestedObjectSchema(levels int, leaf any) any {
+	for i := 0; i < levels; i++ {
+		leaf = map[string]any{"type": "object", "properties": map[string]any{"child": leaf}}
+	}
+	return leaf
+}
+
+func museJSONContainerDepth(value any) int {
+	max := 0
+	switch value := value.(type) {
+	case map[string]any:
+		for _, child := range value {
+			if depth := museJSONContainerDepth(child); depth > max {
+				max = depth
+			}
+		}
+		return max + 1
+	case []any:
+		for _, child := range value {
+			if depth := museJSONContainerDepth(child); depth > max {
+				max = depth
+			}
+		}
+		return max + 1
+	default:
+		return 0
+	}
+}
+
+func TestMuseToolSchemaDepthLimit(t *testing.T) {
+	for _, levels := range []int{3, 4, 5, 12} {
+		t.Run(strconv.Itoa(levels), func(t *testing.T) {
+			schema := museNestedObjectSchema(levels, map[string]any{"type": "string"})
+			raw, err := json.Marshal(schema)
+			require.NoError(t, err)
+			got, changed, err := expandMuseRecursiveToolSchema(raw)
+			require.NoError(t, err)
+			require.Equal(t, museJSONContainerDepth(schema) > museToolSchemaDepthLimit, changed)
+			var result any
+			require.NoError(t, json.Unmarshal(got, &result))
+			require.LessOrEqual(t, museJSONContainerDepth(result), museToolSchemaDepthLimit)
+			args := any("value")
+			for i := 0; i < levels; i++ {
+				args = map[string]any{"child": args}
+			}
+			encodedArgs, err := json.Marshal(args)
+			require.NoError(t, err)
+			requireJSONSchemaAdmits(t, string(raw), string(encodedArgs))
+			requireJSONSchemaAdmits(t, string(got), string(encodedArgs))
+		})
+	}
+}
+
+func TestMuseToolSchemaDepthCodexJSONValueUnion(t *testing.T) {
+	// Codex 工具的任意 JSON 参数常用组合类型自引用；固定展开次数无法限制组合后的实际深度。
+	schema := map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"payload": museNestedObjectSchema(3, map[string]any{"$ref": "#/$defs/value"})},
+		"$defs": map[string]any{"value": map[string]any{"anyOf": []any{
+			map[string]any{"type": "string"},
+			map[string]any{"type": "array", "items": map[string]any{"$ref": "#/$defs/value"}},
+			map[string]any{"type": "object", "additionalProperties": map[string]any{"$ref": "#/$defs/value"}},
+		}}},
+	}
+	raw, err := json.Marshal(schema)
+	require.NoError(t, err)
+	got, changed, err := expandMuseRecursiveToolSchema(raw)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NotContains(t, string(got), `"$ref"`)
+	var result any
+	require.NoError(t, json.Unmarshal(got, &result))
+	require.LessOrEqual(t, museJSONContainerDepth(result), museToolSchemaDepthLimit)
+	args := `{"payload":{"child":{"child":{"child":{"nested":["one",{"more":["two"]}]}}}}}`
+	requireJSONSchemaAdmits(t, string(raw), args)
+	requireJSONSchemaAdmits(t, string(got), args)
+}
+
+func TestMuseToolSchemaDepthAcyclicRefChain(t *testing.T) {
+	schema := map[string]any{
+		"type": "object", "properties": map[string]any{"v": map[string]any{"$ref": "#/$defs/deep"}},
+		"$defs": map[string]any{"deep": museNestedObjectSchema(8, map[string]any{"type": "string"})},
+	}
+	raw, err := json.Marshal(schema)
+	require.NoError(t, err)
+	got, changed, err := expandMuseRecursiveToolSchema(raw)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NotContains(t, string(got), `"$ref"`)
+	require.NotContains(t, string(got), `"$defs"`)
+	var result any
+	require.NoError(t, json.Unmarshal(got, &result))
+	require.LessOrEqual(t, museJSONContainerDepth(result), museToolSchemaDepthLimit)
+}
+
+func TestMuseToolSchemaDepthNonMonotoneKeywords(t *testing.T) {
+	deep := museNestedObjectSchema(8, map[string]any{"type": "string"})
+	for _, keyword := range []string{"not", "oneOf", "if", "unevaluatedProperties"} {
+		t.Run(keyword, func(t *testing.T) {
+			schema := map[string]any{"type": "object", keyword: deep}
+			if keyword == "oneOf" {
+				schema[keyword] = []any{deep, map[string]any{"type": "string"}}
+			}
+			raw, err := json.Marshal(schema)
+			require.NoError(t, err)
+			got, changed, err := expandMuseRecursiveToolSchema(raw)
+			require.NoError(t, err)
+			require.True(t, changed)
+			require.JSONEq(t, `{"type":"object"}`, string(got))
+		})
+	}
+}
+
+func TestMuseToolSchemaDepthPreservesInstanceData(t *testing.T) {
+	deep := museNestedObjectSchema(8, map[string]any{"type": "string"})
+	for _, keyword := range []string{"default", "examples", "const", "enum"} {
+		t.Run(keyword, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{"type": "object", keyword: []any{deep}})
+			require.NoError(t, err)
+			got, changed, err := expandMuseRecursiveToolSchema(raw)
+			require.NoError(t, err)
+			require.False(t, changed)
+			require.Equal(t, raw, got)
+		})
+	}
+}
+
+func TestMuseToolSchemaDepthRuntimeCarriers(t *testing.T) {
+	deep, err := json.Marshal(museNestedObjectSchema(12, map[string]any{"type": "string"}))
+	require.NoError(t, err)
+	tool := `{"type":"function","name":"deep","parameters":` + string(deep) + `}`
+	for _, carrier := range []struct{ body, path string }{
+		{`{"tools":[` + tool + `]}`, "tools.0.parameters"},
+		{`{"tools":[{"type":"function","function":{"name":"deep","parameters":` + string(deep) + `}}]}`, "tools.0.function.parameters"},
+		{`{"input":[{"type":"additional_tools","tools":[{"type":"namespace","name":"n","tools":[` + tool + `]}]}]}`, "input.0.tools.0.tools.0.parameters"},
+		{`{"input":[{"type":"tool_search_output","status":"completed","tools":[{"type":"namespace","name":"n","children":[` + tool + `]}]}]}`, "input.0.tools.0.children.0.parameters"},
+	} {
+		t.Run(carrier.path, func(t *testing.T) {
+			got, changed, err := sanitizeMuseRecursiveToolSchemas([]byte(carrier.body))
+			require.NoError(t, err)
+			require.True(t, changed)
+			var parsed any
+			require.NoError(t, json.Unmarshal([]byte(gjson.GetBytes(got, carrier.path).Raw), &parsed))
+			require.LessOrEqual(t, museJSONContainerDepth(parsed), museToolSchemaDepthLimit)
+		})
+	}
 }
 
 func TestMuseRecursiveToolSchemaUnchangedAndBoundaries(t *testing.T) {
