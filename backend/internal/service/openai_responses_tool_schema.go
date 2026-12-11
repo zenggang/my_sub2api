@@ -227,6 +227,7 @@ type openAIResponsesToolSchemaOptions struct {
 	replaceNullParameterTypes       bool
 	injectObjectUnionRootObjectType bool
 	dropNullRequired                bool
+	expandMuseRecursiveRefs         bool
 }
 
 type openAIResponsesToolSchemaContext uint8
@@ -323,6 +324,13 @@ func (p *openAIResponsesToolSchemaParser) parseValue(
 			context = openAIResponsesToolSchemaTool
 		case "additional_tools":
 			context = openAIResponsesToolSchemaToolCarrier
+		case "tool_search_output":
+			if p.options.expandMuseRecursiveRefs {
+				context = openAIResponsesToolSchemaToolCarrier
+			} else {
+				p.pos = probe.pos
+				return nil
+			}
 		default:
 			// Nothing inside this item can be edited, so the probe walk is the
 			// whole job: reuse where it stopped instead of walking the item a
@@ -387,6 +395,9 @@ func (p *openAIResponsesToolSchemaParser) parseObject(
 		valueStart := p.pos
 
 		childContext, childSchemaRoot := openAIResponsesToolSchemaChildContext(context, key)
+		if p.options.expandMuseRecursiveRefs && context == openAIResponsesToolSchemaTool && key.is("children") {
+			childContext = openAIResponsesToolSchemaTools
+		}
 		if err := p.parseValue(childContext, childSchemaRoot, depth); err != nil {
 			return err
 		}
@@ -404,6 +415,17 @@ func (p *openAIResponsesToolSchemaParser) parseObject(
 			parameterCount++
 			parameterValueStart = valueStart
 			parameterValueEnd = valueEnd
+		}
+		if p.options.expandMuseRecursiveRefs && childSchemaRoot {
+			expanded, changed, err := expandMuseRecursiveToolSchema(p.body[valueStart:valueEnd])
+			if err != nil {
+				return fmt.Errorf("expand Muse recursive tool schema: %w", err)
+			}
+			if changed {
+				if err := p.addEdit(valueStart, valueEnd, string(expanded)); err != nil {
+					return err
+				}
+			}
 		}
 		if p.options.removeUnsupportedRegexPatterns {
 			if context == openAIResponsesToolSchema && key.is("patternProperties") {

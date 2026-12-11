@@ -203,6 +203,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// 上游协议统一由 resolveUpstreamProtocol 判定（按模型分流时带上游模型目录）。OpenAI API Key 账号只会落到
 	// Responses / Chat Completions，上面的归一化对两条路径都生效。
 	routingModel := upstreamRoutingModel(account, body, "")
+	if account.IsOpenCodeGo() && strings.EqualFold(resolveMappedUpstreamModel(account, body, ""), "muse-ember-1.1-free") {
+		// Muse 上游会拒绝递归工具定义；只在该模型出站前有限展开，保留入站原文供重试使用。
+		if adapted, changed, adaptErr := sanitizeMuseRecursiveToolSchemas(body); adaptErr != nil {
+			logger.LegacyPrintf("service.openai_gateway", "[OpenCode] Muse recursive tool schema compatibility skipped account=%d: %v", account.ID, adaptErr)
+		} else if changed {
+			body = adapted
+			originalBody = adapted
+			requestView = newOpenAIRequestView(body)
+			logger.LegacyPrintf("service.openai_gateway", "[OpenCode] Muse recursive tool schema expanded account=%d", account.ID)
+		}
+	}
 	if account.IsOpenCodeGo() && IsOpenCodeUnsupportedModel(routingModel) {
 		return nil, writeOpenCodeUnsupportedModelError(c, false, routingModel)
 	}
