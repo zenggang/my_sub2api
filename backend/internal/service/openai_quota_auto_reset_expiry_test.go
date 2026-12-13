@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -139,6 +140,23 @@ func TestOpenAIQuotaAutoResetService_ExpiryIgnoresSchedulingState(t *testing.T) 
 		change(repo.account)
 		require.NoError(t, svc.evaluateAccount(context.Background(), 601))
 		require.Zero(t, quota.resetCalls.Load())
+	}
+}
+
+func TestOpenAIQuotaAutoResetService_ExpiryRemainsIndependentOfUsageWindows(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("usage_enabled=%t", enabled), func(t *testing.T) {
+			svc, repo, quota, _ := newExpiryResetFixture(t)
+			repo.account.Extra[OpenAIAutoResetCreditEnabledExtraKey] = enabled
+			repo.account.Extra[OpenAIAutoResetCredit5hDisabledExtraKey] = true
+			repo.account.Extra[OpenAIAutoResetCredit7dDisabledExtraKey] = !enabled
+			repo.account.Extra["codex_5h_used_percent"] = 100.0
+			quota.usage.RateLimit.PrimaryWindow.UsedPercent = 100
+			require.NoError(t, svc.evaluateAccount(context.Background(), 601))
+			require.Equal(t, int32(1), quota.resetCalls.Load())
+			require.Equal(t, openAIAutoResetTriggerExpiry, repo.stateForTest().TriggerReason)
+			require.Empty(t, repo.stateForTest().TriggerWindow)
+		})
 	}
 }
 
