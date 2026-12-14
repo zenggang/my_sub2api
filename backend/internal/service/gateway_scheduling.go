@@ -113,6 +113,10 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 // metadataUserID: 用于客户端亲和调度，从中提取客户端 ID
 // sub2apiUserID: 系统用户 ID，用于二维亲和调度
 func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (*AccountSelectionResult, error) {
+	return s.SelectHTTPAccountWithLoadAwareness(ctx, groupID, sessionHash, requestedModel, excludedIDs, metadataUserID, sub2apiUserID, nil)
+}
+
+func (s *GatewayService) SelectHTTPAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64, policy *CompositeHTTPAccountPolicy) (*AccountSelectionResult, error) {
 	// 调试日志：记录调度入口参数
 	excludedIDsList := make([]int64, 0, len(excludedIDs))
 	for id := range excludedIDs {
@@ -145,6 +149,14 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 	if derefGroupID(groupID) != origGroupID {
 		if upstreamModel, ok := ResolvedUpstreamModelFromContext(ctx); ok && upstreamModel != "" {
 			requestedModel = upstreamModel
+		}
+	}
+
+	// fallback 可能切入跨族池。必须等有效分组和平台确定后，粘性命中及抢槽之前再合并名单。
+	if policy != nil {
+		excludedIDs, err = policy.exclusions(ctx, groupID, platform, excludedIDs)
+		if err != nil {
+			return nil, err
 		}
 	}
 

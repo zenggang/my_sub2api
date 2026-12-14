@@ -228,6 +228,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	poolDenials := newCompositePoolPlatformDenials()
 
 	// 3. Account selection + failover loop
+	userPolicy := &service.CompositeHTTPAccountPolicy{Gateway: h.openAIGatewayService, UserID: subject.UserID}
 	fs := NewFailoverState(h.maxAccountSwitches, false)
 	if groupPlatform == service.PlatformGemini {
 		fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
@@ -250,8 +251,11 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				selectCtx = maskedCtx
 			}
 		}
-		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, selectionSessionHash, schedReqModel, fs.FailedAccountIDs, "", int64(0))
+		selection, err := h.gatewayService.SelectHTTPAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, selectionSessionHash, schedReqModel, fs.FailedAccountIDs, "", int64(0), userPolicy)
 		if err != nil {
+			if h.handleCompositePolicyError(c, err, streamStarted, h.responsesErrorResponse) {
+				return
+			}
 			if failoverClientGone(c) {
 				reqLog.Info("gateway.responses.account_select_aborted_client_disconnected", zap.Error(err))
 				return
@@ -426,6 +430,16 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		// ctx 上（composite/fallback 还可能解析出与入口分组不同的门），直接用
 		// requestCtx 会退化为空操作。
 		admissionCtx := service.ContextWithSelectionProfitGate(requestCtx, selection)
+		if policyErr := userPolicy.CheckAdmission(admissionCtx, account); policyErr != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+			if h.handleCompositePolicyError(c, policyErr, streamStarted, h.responsesErrorResponse) {
+				return
+			}
+			continue
+		}
 		latest, vetoed, reason := h.gatewayService.GatewayProfitControlVetoLatest(admissionCtx, account)
 		if vetoed {
 			if accountReleaseFunc != nil {

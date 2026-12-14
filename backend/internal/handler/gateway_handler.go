@@ -697,6 +697,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}()
 
 	for {
+		userPolicy := &service.CompositeHTTPAccountPolicy{Gateway: h.openAIGatewayService, UserID: subject.UserID}
 		fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession)
 		var lastPolicyFailure compositePoolAttemptPolicyFailure
 		retryWithFallback := false
@@ -727,8 +728,11 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					selectCtx = maskedCtx
 				}
 			}
-			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, sessionKey, schedReqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
+			selection, err := h.gatewayService.SelectHTTPAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, sessionKey, schedReqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID, userPolicy)
 			if err != nil {
+				if h.handleCompositePolicyError(c, err, streamStarted, h.errorResponse) {
+					return
+				}
 				if failoverClientGone(c) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
 					return
@@ -950,6 +954,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 终检与准入后绑定使用选号结果携带的门（见 responses 同名注释）。
 			admissionCtx := service.ContextWithSelectionProfitGate(c.Request.Context(), selection)
+			if policyErr := userPolicy.CheckAdmission(admissionCtx, account); policyErr != nil {
+				if accountReleaseFunc != nil {
+					accountReleaseFunc()
+				}
+				h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
+				if h.handleCompositePolicyError(c, policyErr, streamStarted, h.errorResponse) {
+					return
+				}
+				continue
+			}
 			latest, vetoed, reason := h.gatewayService.GatewayProfitControlVetoLatest(admissionCtx, account)
 			if vetoed {
 				if accountReleaseFunc != nil {

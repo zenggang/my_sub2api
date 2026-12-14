@@ -75,3 +75,19 @@ func (h *OpenAIGatewayHandler) checkOpenAIAccountPauseAdmission(c *gin.Context, 
 	}
 	return openAISlotAcquireFailed
 }
+
+// 通用网关可能在一次跨族重选中改由 OpenAI 转发。名单故障必须本地终止，不能走容量错误或上游重试。
+func (h *GatewayHandler) handleCompositePolicyError(c *gin.Context, err error, streamStarted bool, write func(*gin.Context, int, string, string)) bool {
+	if !service.IsOpenAIAccountPausePolicyError(err) {
+		return false
+	}
+	markOpenAIAccountPausePolicyError(c)
+	requestLogger(c, "handler.composite_account_policy").Warn("openai.account_pause_policy_unavailable", zap.Error(err))
+	const message = "Account scheduling policy is temporarily unavailable"
+	if streamStarted {
+		h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", message, true)
+	} else {
+		write(c, http.StatusServiceUnavailable, "api_error", message)
+	}
+	return true
+}

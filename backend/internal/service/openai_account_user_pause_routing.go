@@ -216,3 +216,54 @@ func (s *OpenAIGatewayService) selectOpenAIAccountWithPauseAdmission(ctx context
 		return account, nil
 	}
 }
+
+// CompositeHTTPAccountPolicy 只用于通用网关的 HTTP 文本请求，跨平台重选时只排除被否决的账号。
+type CompositeHTTPAccountPolicy struct {
+	Gateway *OpenAIGatewayService
+	UserID  int64
+	denied  map[int64]struct{}
+}
+
+func (p *CompositeHTTPAccountPolicy) scope(ctx context.Context) context.Context {
+	return WithOpenAIHTTPAccountPauseScope(context.WithValue(ctx, ctxkey.UserID, p.UserID))
+}
+
+func (p *CompositeHTTPAccountPolicy) exclusions(ctx context.Context, groupID *int64, platform string, excluded map[int64]struct{}) (map[int64]struct{}, error) {
+	includesOpenAI := platform == PlatformOpenAI
+	if GenericCompositePoolActive(ctx) {
+		includesOpenAI = false
+		for _, candidate := range CompositeCandidatePlatformsFromContext(ctx) {
+			if candidate == PlatformOpenAI && !compositePoolPlatformDenied(ctx, candidate) {
+				includesOpenAI = true
+				break
+			}
+		}
+	}
+	if !includesOpenAI {
+		return excluded, nil
+	}
+	// 不将本次选号快照写回请求，下一次尝试必须读取已提交的新规则。
+	_, merged, err := p.Gateway.withOpenAIAccountUserPauseExclusions(p.scope(ctx), groupID, PlatformOpenAI, excluded)
+	if err != nil {
+		return nil, err
+	}
+	for id := range p.denied {
+		merged[id] = struct{}{}
+	}
+	return merged, nil
+}
+
+// CheckAdmission 在排队结束或直接取得槽位后重新读取，名单否决不消耗上游重试预算。
+func (p *CompositeHTTPAccountPolicy) CheckAdmission(ctx context.Context, account *Account) error {
+	if account.Platform != PlatformOpenAI {
+		return nil
+	}
+	err := p.Gateway.CheckOpenAIAccountUserPause(p.scope(ctx), account)
+	if errors.Is(err, ErrOpenAIAccountUserPaused) {
+		if p.denied == nil {
+			p.denied = make(map[int64]struct{})
+		}
+		p.denied[account.ID] = struct{}{}
+	}
+	return err
+}

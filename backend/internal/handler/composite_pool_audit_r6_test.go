@@ -132,6 +132,7 @@ func TestClaudeCodeOnlyFallback_AnthropicToCompositePoolDelegatesOpenAIWithoutLe
 		nil, usageRepo, nil, nil, nil, nil, nil, cfg, nil, nil, bs, nil, nil,
 		openAIUpstream, service.NewDeferredService(nil, nil, 0), nil, nil, nil, nil, nil, nil, nil,
 	)
+	oaSvc.SetAccountUserPauseService(newUnpausedAccountUserPauseService())
 	billingCache := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingCache.Stop)
 

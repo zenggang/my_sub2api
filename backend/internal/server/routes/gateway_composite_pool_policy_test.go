@@ -201,7 +201,27 @@ func (u *captureUpstream) capturedSnapshot() []poolPolicyCapturedRequest {
 	return append([]poolPolicyCapturedRequest(nil), u.captured...)
 }
 
-func (u *captureUpstream) respondFor(req *http.Request) *http.Response {
+const poolMessagesSSE = `event: message_start
+data: {"type":"message_start","message":{"id":"msg_pool","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+
+func (u *captureUpstream) respondFor(req *http.Request, body []byte) *http.Response {
 	if u.failHost[req.URL.Hostname()] {
 		return &http.Response{
 			StatusCode: http.StatusTooManyRequests,
@@ -211,6 +231,13 @@ func (u *captureUpstream) respondFor(req *http.Request) *http.Response {
 			},
 			Body: io.NopCloser(strings.NewReader(`{"error":{"message":"rate limited"}}`)),
 		}
+	}
+	if req.URL.Hostname() == "anthropic-pool-fake.test" && strings.HasSuffix(req.URL.Path, "/messages") {
+		// Responses / Chat 转 Anthropic 时即使下游未请求流，上游仍使用 Messages SSE。
+		if gjson.GetBytes(body, "stream").Bool() {
+			return compositeDispatchResponse("text/event-stream", poolMessagesSSE)
+		}
+		return compositeDispatchResponse("application/json", `{"id":"msg_pool","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
 	}
 	if strings.HasSuffix(req.URL.Path, "/responses/compact") {
 		return compositeDispatchResponse("application/json", `{"id":"resp_compact","object":"response.compaction","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`)
@@ -226,13 +253,13 @@ func (u *captureUpstream) respondFor(req *http.Request) *http.Response {
 }
 
 func (u *captureUpstream) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
-	u.capture(req, accountID)
-	return u.respondFor(req), nil
+	body := u.capture(req, accountID)
+	return u.respondFor(req, body), nil
 }
 
 func (u *captureUpstream) DoWithTLS(req *http.Request, _ string, accountID int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
-	u.capture(req, accountID)
-	return u.respondFor(req), nil
+	body := u.capture(req, accountID)
+	return u.respondFor(req, body), nil
 }
 
 type poolPolicyRouterInput struct {

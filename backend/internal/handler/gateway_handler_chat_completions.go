@@ -207,6 +207,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		poolPromptCacheKey = h.openAIGatewayService.ExtractSessionID(c, body)
 	}
 	// 3. Account selection + failover loop
+	userPolicy := &service.CompositeHTTPAccountPolicy{Gateway: h.openAIGatewayService, UserID: subject.UserID}
 	fs := NewFailoverState(h.maxAccountSwitches, false)
 	if groupPlatform == service.PlatformGemini {
 		fs = NewFailoverState(h.maxAccountSwitchesGemini, false)
@@ -229,8 +230,11 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				selectCtx = maskedCtx
 			}
 		}
-		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, selectionSessionHash, schedReqModel, fs.FailedAccountIDs, "", int64(0))
+		selection, err := h.gatewayService.SelectHTTPAccountWithLoadAwareness(selectCtx, schedAPIKey.GroupID, selectionSessionHash, schedReqModel, fs.FailedAccountIDs, "", int64(0), userPolicy)
 		if err != nil {
+			if h.handleCompositePolicyError(c, err, streamStarted, h.chatCompletionsErrorResponse) {
+				return
+			}
 			if failoverClientGone(c) {
 				reqLog.Info("gateway.cc.account_select_aborted_client_disconnected", zap.Error(err))
 				return
@@ -368,6 +372,16 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		// 终检与准入后绑定使用选号结果携带的门（见 responses 同名注释）。
 		admissionCtx := service.ContextWithSelectionProfitGate(c.Request.Context(), selection)
+		if policyErr := userPolicy.CheckAdmission(admissionCtx, account); policyErr != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			h.gatewayService.ReleaseAccountSession(context.Background(), account, selectionSessionHash)
+			if h.handleCompositePolicyError(c, policyErr, streamStarted, h.chatCompletionsErrorResponse) {
+				return
+			}
+			continue
+		}
 		latest, vetoed, reason := h.gatewayService.GatewayProfitControlVetoLatest(admissionCtx, account)
 		if vetoed {
 			if accountReleaseFunc != nil {
