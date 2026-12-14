@@ -224,3 +224,15 @@ func TestAuditRecordsEveryMCPOAuthReadWithGrant(t *testing.T) {
 	require.Equal(t, "grant-1", logs[0].Extra["mcp_grant_id"])
 	require.Equal(t, "admin_list_users", logs[0].Extra["mcp_tool"])
 }
+
+func TestAccountUserPolicyAuditKeepsSwitchDetailsOnly(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	fields := map[string]any{
+		"account_id": int64(58), "previous_mode": "blacklist", "mode": "whitelist",
+		"expected_revision": int64(0), "revision": int64(1), "cleared_count": int64(3),
+		"result": "success", "changed": true,
+	}
+	SetAuditExtra(c, fields)
+	SetAuditExtra(c, map[string]any{"members": []int64{8}, "email": "user@example.com"})
+	require.Equal(t, fields, c.MustGet(auditCtxKeyExtra))
+}

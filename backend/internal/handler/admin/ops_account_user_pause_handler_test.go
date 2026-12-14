@@ -18,6 +18,9 @@ import (
 
 type accountPauseAPIRepository struct {
 	service.AccountUserPauseRepository
+	service.AccountUserPolicyRepository
+	change         service.AccountUserPolicyChange
+	policySummary  *service.AccountUserPolicySummary
 	failure        error
 	paused         bool
 	summaryFailure error
@@ -48,6 +51,9 @@ func (r *accountPauseAPIRepository) Summary(_ context.Context, pairs []service.A
 	r.summaryPairs = pairs
 	if r.summaryFailure != nil {
 		return nil, r.summaryFailure
+	}
+	if r.policySummary != nil {
+		return &service.AccountUserPauseSummary{Policy: r.policySummary}, nil
 	}
 	return &service.AccountUserPauseSummary{Available: true, Counts: map[int64]int64{999: 4}, ActivePausedUsers: map[int64][]int64{}}, nil
 }
@@ -90,6 +96,10 @@ func newAccountPauseAPI(t *testing.T) (*gin.Engine, *accountPauseAPIRepository) 
 	router.POST("/pause", h.PauseAccountUser)
 	router.POST("/resume", h.ResumeAccountUser)
 	router.GET("/observation", h.GetAccountSlotObservation)
+	router.GET("/policy", h.GetAccountUserPolicy)
+	router.POST("/policy/mode", h.SetAccountUserPolicyMode)
+	router.POST("/policy/add", h.AddAccountUserPolicyMember)
+	router.POST("/policy/remove", h.RemoveAccountUserPolicyMember)
 	return router, repo
 }
 func accountPauseAPICall(router *gin.Engine, method, path, body, role string) *httptest.ResponseRecorder {

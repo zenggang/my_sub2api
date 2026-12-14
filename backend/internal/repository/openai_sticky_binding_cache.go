@@ -325,9 +325,9 @@ func (c *gatewayCache) RebindOpenAIDispatchSession(ctx context.Context, record *
 	scope.Protocol = "http"
 	// 旧操作的引用由脚本读阶段捕获，不能从请求携带的旧 marker 决定要替代哪条历史。
 	q := map[string]any{"scope": scope, "expected": expected, "index": i + 1, "target": record.Operation.TargetAccountID, "target_eligible": eligible, "enabled": true, "ttl_ms": ttl.Milliseconds(), "legacy_ttl_ms": legacyTTL.Milliseconds(), "new_revision": revision, "rebound_at": time.Now().UTC().Format(time.RFC3339Nano), "execution_deadline_ms": record.Operation.ExecutionDeadline.UnixMilli(), "observation_deadline_ms": record.Operation.ObservationDeadline.UnixMilli()}
-	// 暂停是本地用户路由限制，逐项回执保留具体原因，不伪装成账号故障。
-	if !eligible && record.Operation.Sessions[i].Reason == "user_account_paused" {
-		q["target_ineligible_reason"] = "user_account_paused"
+	// 黑名单命中、白名单未命中都是用户路由限制，逐项回执保留具体原因。
+	if reason := record.Operation.Sessions[i].Reason; !eligible && (reason == service.AccountUserBlacklistedReason || reason == service.AccountUserNotWhitelistedReason) {
+		q["target_ineligible_reason"] = reason
 	}
 	raw, e := json.Marshal(q)
 	if e != nil {

@@ -49,11 +49,15 @@ func newAccountPausePostgres(t *testing.T) (*sql.DB, *sql.DB, string, string) {
 	db.SetMaxOpenConns(8)
 	t.Cleanup(func() { _ = db.Close() })
 	_, err = db.ExecContext(ctx, `CREATE TABLE users (id BIGINT PRIMARY KEY,email TEXT NOT NULL,username TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'active',deleted_at TIMESTAMPTZ NULL);
- CREATE TABLE accounts (id BIGINT PRIMARY KEY,platform TEXT NOT NULL,deleted_at TIMESTAMPTZ NULL);
+ CREATE TABLE accounts (id BIGINT PRIMARY KEY,platform TEXT NOT NULL,type TEXT NOT NULL DEFAULT 'oauth',deleted_at TIMESTAMPTZ NULL);
  INSERT INTO users(id,email) VALUES(7,'admin@example.com'),(8,'user@example.com'),(9,'other@example.com'),(10,'new@example.com');
  INSERT INTO accounts(id,platform) VALUES(29,'openai'),(30,'openai'),(999,'openai'),(31,'anthropic');`)
 	require.NoError(t, err)
 	migration, err := os.ReadFile("../../migrations/246_account_user_scheduling_pauses.sql")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, string(migration))
+	require.NoError(t, err)
+	migration, err = os.ReadFile("../../migrations/253_account_user_scheduling_policies.sql")
 	require.NoError(t, err)
 	_, err = db.ExecContext(ctx, string(migration))
 	require.NoError(t, err)
@@ -201,4 +205,138 @@ func TestAccountUserPausePostgresPersistenceLifecycleAndIdleSummary(t *testing.T
 	resumed, err = repo.SetPaused(ctx, 123456, 9, 7, false)
 	require.NoError(t, err)
 	require.False(t, resumed.Changed)
+}
+
+func TestAccountUserPolicyPostgresSwitchAndExclusions(t *testing.T) {
+	db, _, _, _ := newAccountPausePostgres(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	legacy := NewAccountUserPauseRepository(db)
+	repo := legacy.(service.AccountUserPolicyRepository)
+	// 模拟升级前已有两页暂停记录，另一账号的暂停不能随模式切换被清空。
+	_, err := db.ExecContext(ctx, `INSERT INTO account_user_scheduling_pauses(account_id,user_id) VALUES(29,8),(29,10),(30,9)`)
+	require.NoError(t, err)
+	decision := func(userID int64, want string) {
+		t.Helper()
+		batch, err := legacy.PausedAccountIDs(ctx, userID)
+		require.NoError(t, err)
+		_, excluded := batch[29]
+		require.Equal(t, want != "", excluded)
+		_, excludedOn30 := batch[30]
+		require.Equal(t, userID == 9, excludedOn30)
+		reason, err := repo.ExclusionReason(ctx, 29, userID)
+		require.NoError(t, err)
+		require.Equal(t, want, reason)
+	}
+	list, err := repo.PolicyPage(ctx, 29, 1, 1)
+	require.NoError(t, err)
+	require.Equal(t, service.AccountUserBlacklist, list.Mode)
+	require.Zero(t, list.Revision)
+	require.Equal(t, int64(2), list.Pages)
+	decision(8, service.AccountUserBlacklistedReason)
+	decision(9, "")
+	switchWhite := service.AccountUserPolicyChange{Action: "mode", Mode: service.AccountUserWhitelist, AccountID: 29, AdminID: 7}
+	first, err := repo.MutatePolicy(ctx, switchWhite)
+	require.NoError(t, err)
+	require.True(t, first.Changed)
+	require.Equal(t, int64(2), first.ClearedCount)
+	require.Equal(t, int64(1), first.Revision)
+	decision(8, service.AccountUserNotWhitelistedReason)
+	decision(9, service.AccountUserNotWhitelistedReason)
+	summary, err := legacy.Summary(ctx, nil)
+	require.NoError(t, err)
+	require.False(t, summary.Available)
+	require.True(t, summary.Policy.Available)
+	require.Equal(t, service.AccountUserPolicyState{Mode: service.AccountUserWhitelist, Revision: 1, ActiveMemberIDs: []int64{}}, summary.Policy.Accounts[29])
+	require.Equal(t, int64(1), summary.Policy.Accounts[30].MemberCount)
+	require.Contains(t, summary.Policy.Accounts, int64(999))
+	require.NotContains(t, summary.Policy.Accounts, int64(31))
+	_, err = legacy.List(ctx, 29, 1, 20)
+	require.ErrorIs(t, err, service.ErrAccountUserPolicyChanged)
+	_, err = legacy.SetPaused(ctx, 29, 8, 7, true)
+	require.ErrorIs(t, err, service.ErrAccountUserPolicyChanged)
+
+	add := service.AccountUserPolicyChange{Action: "add", ExpectedMode: service.AccountUserWhitelist, ExpectedRevision: 1, AccountID: 29, UserID: 9, AdminID: 7}
+	member, err := repo.MutatePolicy(ctx, add)
+	require.NoError(t, err)
+	require.True(t, member.IsMember)
+	require.Equal(t, int64(2), member.Revision)
+	decision(8, service.AccountUserNotWhitelistedReason)
+	decision(9, "")
+	summary, err = legacy.Summary(ctx, []service.AccountUserPausePair{{AccountID: 29, UserID: 9}, {AccountID: 29, UserID: 9}, {AccountID: 29, UserID: 8}})
+	require.NoError(t, err)
+	require.Equal(t, []int64{9}, summary.Policy.Accounts[29].ActiveMemberIDs)
+	require.Equal(t, int64(1), summary.Policy.Accounts[29].MemberCount)
+	_, err = repo.MutatePolicy(ctx, switchWhite)
+	require.ErrorIs(t, err, service.ErrAccountUserPolicyChanged)
+	switchWhite.ExpectedRevision = 2
+	same, err := repo.MutatePolicy(ctx, switchWhite)
+	require.NoError(t, err)
+	require.False(t, same.Changed)
+	require.Equal(t, int64(1), same.Total)
+	require.Equal(t, int64(2), same.Revision)
+	// 移出最后一人后仍为白名单。
+	remove := add
+	remove.ExpectedRevision, remove.Action = 2, "remove"
+	empty, err := repo.MutatePolicy(ctx, remove)
+	require.NoError(t, err)
+	require.Zero(t, empty.Total)
+	require.Equal(t, service.AccountUserWhitelist, empty.Mode)
+	decision(9, service.AccountUserNotWhitelistedReason)
+	add.ExpectedRevision = empty.Revision
+	member, err = repo.MutatePolicy(ctx, add)
+	require.NoError(t, err)
+	black := service.AccountUserPolicyChange{Action: "mode", Mode: service.AccountUserBlacklist, ExpectedRevision: member.Revision, AccountID: 29, AdminID: 7}
+	changed, err := repo.MutatePolicy(ctx, black)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), changed.ClearedCount)
+	require.Zero(t, changed.Total)
+	decision(8, "")
+	decision(9, "")
+	_, err = legacy.SetPaused(ctx, 29, 9, 7, false)
+	require.ErrorIs(t, err, service.ErrAccountUserPolicyChanged)
+}
+
+func TestAccountUserPolicyPostgresStaleSwitchAndRollback(t *testing.T) {
+	db, observer, _, schema := newAccountPausePostgres(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	legacy := NewAccountUserPauseRepository(db)
+	repo := legacy.(service.AccountUserPolicyRepository)
+	_, err := db.ExecContext(ctx, `UPDATE accounts SET type='setup-token' WHERE id=29; UPDATE accounts SET type='apikey' WHERE id=30`)
+	require.NoError(t, err)
+	change := service.AccountUserPolicyChange{Action: "mode", Mode: service.AccountUserWhitelist, AccountID: 30, AdminID: 7}
+	_, err = repo.MutatePolicy(ctx, change)
+	require.ErrorIs(t, err, service.ErrAccountUserPolicyUnsupported)
+	change.AccountID = 29
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `SELECT id FROM accounts WHERE id=29 FOR NO KEY UPDATE;
+ INSERT INTO account_user_scheduling_pauses(account_id,user_id) VALUES(29,8);
+ INSERT INTO account_user_scheduling_policies(account_id,mode,revision) VALUES(29,'blacklist',1)`)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() {
+		_, err := repo.MutatePolicy(ctx, change)
+		done <- err
+	}()
+	waitAccountPauseRowLock(t, observer, schema)
+	require.NoError(t, tx.Commit())
+	require.ErrorIs(t, <-done, service.ErrAccountUserPolicyChanged)
+	// 清空后的策略更新若违反管理员外键，整个事务都应回滚。
+	change.ExpectedRevision, change.AdminID = 1, 123456
+	_, err = repo.MutatePolicy(ctx, change)
+	var pgErr *pq.Error
+	require.ErrorAs(t, err, &pgErr)
+	require.Equal(t, pq.ErrorCode("23503"), pgErr.Code)
+	page, err := repo.PolicyPage(ctx, 29, 1, 20)
+	require.NoError(t, err)
+	require.Equal(t, service.AccountUserBlacklist, page.Mode)
+	require.Equal(t, int64(1), page.Revision)
+	require.Len(t, page.Items, 1)
+	require.Equal(t, int64(8), page.Items[0].UserID)
+	change.AdminID = 7
+	_, err = repo.MutatePolicy(ctx, change)
+	require.NoError(t, err)
 }

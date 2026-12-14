@@ -312,3 +312,23 @@ func TestOpenAIDispatchAdmissionRechecksOwnerAfterCapture(t *testing.T) {
 	require.Equal(t, "awaiting_observation", stored.Operation.Sessions[0].Observation)
 	require.Nil(t, stored.Operation.Sessions[0].AssignedAccountID, "碰撞发生在 capture 和 admission 之间，也不能错误归属")
 }
+
+func TestAccountUserPolicyDispatchStoresDenialWithoutRebinding(t *testing.T) {
+	for _, reason := range []string{"user_account_paused", "user_not_in_account_whitelist"} {
+		t.Run(reason, func(t *testing.T) {
+			cache, _ := newDispatchCacheTest(t)
+			scope := dispatchTestScope("denied")
+			before := seedDispatchTest(t, cache, scope, 1)
+			op := reserveDispatchTest(t, cache, before, 2)
+			op.Operation.Sessions[0].Reason = reason
+			require.NoError(t, cache.RebindOpenAIDispatchSession(context.Background(), op, 0, time.Hour, 10*time.Minute, uuid.NewString(), false))
+			stored, err := cache.GetOpenAIDispatchOperation(context.Background(), op.Operation.OperationID)
+			require.NoError(t, err)
+			require.Equal(t, reason, stored.Operation.Sessions[0].Reason)
+			require.Equal(t, reason, stored.Operation.Sessions[0].RebindResult)
+			after := readDispatchTest(t, cache, scope)
+			require.Equal(t, before.AccountID, after.AccountID)
+			require.Equal(t, before.Revision, after.Revision)
+		})
+	}
+}

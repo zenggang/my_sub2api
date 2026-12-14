@@ -59,9 +59,10 @@ type AccountUserPauseResult struct {
 }
 
 type AccountUserPauseSummary struct {
-	Available         bool              `json:"available"`
-	Counts            map[int64]int64   `json:"counts,omitempty"`
-	ActivePausedUsers map[int64][]int64 `json:"active_paused_users,omitempty"`
+	Policy            *AccountUserPolicySummary `json:"-"`
+	Available         bool                      `json:"available"`
+	Counts            map[int64]int64           `json:"counts,omitempty"`
+	ActivePausedUsers map[int64][]int64         `json:"active_paused_users,omitempty"`
 }
 
 // AccountUserPauseRepository 的写入必须在账号行锁内修改并回读；空组合也不能跳过串行化。
@@ -125,11 +126,15 @@ func (s *AccountUserPauseService) IsPaused(ctx context.Context, accountID, userI
 	return paused, accountUserPauseError(err)
 }
 
+func invalidAccountUserPage(accountID int64, page, pageSize int) bool {
+	return accountID <= 0 || page < 1 || pageSize < 1 || pageSize > 100 || int64(page-1) > int64(^uint64(0)>>1)/int64(pageSize)
+}
+
 func (s *AccountUserPauseService) List(ctx context.Context, accountID int64, page, pageSize int) (*AccountUserPausePage, error) {
 	if s == nil || s.repo == nil {
 		return nil, ErrAccountUserPauseUnavailable
 	}
-	if accountID <= 0 || page < 1 || pageSize < 1 || pageSize > 100 || int64(page-1) > int64(^uint64(0)>>1)/int64(pageSize) {
+	if invalidAccountUserPage(accountID, page, pageSize) {
 		return nil, accountUserPauseInvalid()
 	}
 	result, err := s.repo.List(ctx, accountID, page, pageSize)
@@ -143,33 +148,47 @@ func (s *AccountUserPauseService) List(ctx context.Context, accountID int64, pag
 	return result, nil
 }
 
-func (s *AccountUserPauseService) Pause(ctx context.Context, accountID, userID int64, email string, adminID int64) (*AccountUserPauseResult, error) {
-	if s == nil || s.repo == nil || s.users == nil {
-		return nil, ErrAccountUserPauseUnavailable
+func (s *AccountUserPauseService) resolveAccountUserID(ctx context.Context, userID int64, email string) (int64, error) {
+	if s.users == nil {
+		return 0, ErrAccountUserPauseUnavailable
 	}
 	email = strings.ToLower(strings.TrimSpace(email))
-	if accountID <= 0 || adminID <= 0 || userID < 0 || (userID > 0) == (email != "") {
-		return nil, accountUserPauseInvalid()
+	if userID < 0 || (userID > 0) == (email != "") {
+		return 0, accountUserPauseInvalid()
 	}
 	var user *User
 	var err error
 	if email != "" {
 		address, parseErr := mail.ParseAddress(email)
 		if parseErr != nil || address.Address != email || len(email) > 255 {
-			return nil, accountUserPauseInvalid()
+			return 0, accountUserPauseInvalid()
 		}
 		user, err = s.users.GetByEmail(ctx, email)
 	} else {
 		user, err = s.users.GetByID(ctx, userID)
 	}
 	if err != nil {
-		return nil, accountUserPauseError(err)
+		return 0, accountUserPauseError(err)
 	}
 	if user == nil || user.ID <= 0 {
-		return nil, ErrUserNotFound
+		return 0, ErrUserNotFound
+	}
+	return user.ID, nil
+}
+
+func (s *AccountUserPauseService) Pause(ctx context.Context, accountID, userID int64, email string, adminID int64) (*AccountUserPauseResult, error) {
+	if s == nil || s.repo == nil {
+		return nil, ErrAccountUserPauseUnavailable
+	}
+	if accountID <= 0 || adminID <= 0 {
+		return nil, accountUserPauseInvalid()
+	}
+	id, err := s.resolveAccountUserID(ctx, userID, email)
+	if err != nil {
+		return nil, err
 	}
 	// 邮箱只解析身份，事务内仓储还会复核该用户未软删，避免解析与写入之间的删除竞态。
-	result, err := s.repo.SetPaused(ctx, accountID, user.ID, adminID, true)
+	result, err := s.repo.SetPaused(ctx, accountID, id, adminID, true)
 	if err != nil {
 		return nil, accountUserPauseError(err)
 	}
@@ -222,7 +241,8 @@ func (s *AccountUserPauseService) Summary(ctx context.Context, loads map[int64]A
 	if err != nil {
 		return nil, accountUserPauseError(err)
 	}
-	if result == nil || !result.Available {
+	// 旧摘要无法表达白名单时单独标为不可用，保留新版摘要和并发观测。
+	if result == nil || (!result.Available && (result.Policy == nil || !result.Policy.Available)) {
 		return nil, ErrAccountUserPauseUnavailable
 	}
 	return result, nil

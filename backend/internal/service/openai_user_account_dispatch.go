@@ -96,12 +96,8 @@ func (s *OpenAIGatewayService) dispatchTargetReason(ctx context.Context, a *Acco
 	if a.Platform != PlatformOpenAI || !a.IsSchedulable() {
 		return "not_schedulable", nil
 	}
-	paused, err := s.accountUserPauses.IsPaused(ctx, a.ID, userID)
-	if err != nil {
-		return "", err
-	}
-	if paused {
-		return "user_account_paused", nil
+	if reason, err := s.accountUserPauses.ExclusionReason(ctx, a.ID, userID); err != nil || reason != "" {
+		return reason, err
 	}
 	if s.isOpenAIAccountRequestRuntimeBlocked(a, "") || s.isOpenAIAccountBlockedBySchedulingThreshold(ctx, a) {
 		return "runtime_blocked", nil
@@ -303,6 +299,9 @@ func (s *OpenAIGatewayService) CreateOpenAIUserAccountDispatch(ctx context.Conte
 		if pauseErr != nil {
 			return nil, dispatchStoreError(pauseErr, "")
 		}
+		if targetReason == AccountUserNotWhitelistedReason {
+			return nil, dispatchError(422, "TARGET_INELIGIBLE", "用户不在目标账号白名单")
+		}
 		if e != nil || targetReason != "" {
 			return nil, dispatchError(422, "TARGET_INELIGIBLE", "目标账号当前不满足整批基础资格")
 		}
@@ -335,7 +334,7 @@ func (s *OpenAIGatewayService) CreateOpenAIUserAccountDispatch(ctx context.Conte
 			return nil, dispatchStoreError(pauseErr, record.Operation.OperationID)
 		}
 		eligible := e == nil && targetReason == ""
-		if targetReason == "user_account_paused" {
+		if targetReason == AccountUserBlacklistedReason || targetReason == AccountUserNotWhitelistedReason {
 			record.Operation.Sessions[i].Reason = targetReason
 		}
 		ttl := s.dispatchBindingTTL()

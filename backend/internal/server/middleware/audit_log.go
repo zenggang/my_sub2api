@@ -64,6 +64,7 @@ var auditExtraAllowedKeys = map[string]struct{}{
 	"source_account_id": {}, "target_account_id": {}, "rebound_count": {},
 	"skipped_count": {}, "unresolved_count": {},
 	"account_id": {}, "paused": {}, "changed": {},
+	"previous_mode": {}, "mode": {}, "expected_revision": {}, "revision": {}, "cleared_count": {},
 }
 
 // SetAuditExtra adds allowlisted, scalar details to the current audit entry.

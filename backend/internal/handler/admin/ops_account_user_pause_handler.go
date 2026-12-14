@@ -51,50 +51,58 @@ func positivePauseInteger(raw string) (int64, bool) {
 }
 
 func (h *OpsHandler) ListAccountUserPauses(c *gin.Context) {
-	if _, ok := h.accountUserPauseAdmin(c); !ok {
+	accountID, page, pageSize, ok := h.accountUserPageParams(c)
+	if !ok {
 		return
+	}
+	result, err := h.accountUserPauses.List(c.Request.Context(), accountID, page, pageSize)
+	if response.ErrorFrom(c, err) {
+		return
+	}
+	response.Success(c, result)
+}
+
+func (h *OpsHandler) accountUserPageParams(c *gin.Context) (int64, int, int, bool) {
+	if _, ok := h.accountUserPauseAdmin(c); !ok {
+		return 0, 0, 0, false
 	}
 	// ParseQuery 会保留部分有效值；非法转义或分隔符必须整体拒绝，不能静默丢弃输入。
 	query, err := url.ParseQuery(c.Request.URL.RawQuery)
 	if err != nil {
 		accountUserPauseInvalid(c)
-		return
+		return 0, 0, 0, false
 	}
 	for key, values := range query {
 		if len(values) != 1 || (key != "account_id" && key != "page" && key != "page_size") {
 			accountUserPauseInvalid(c)
-			return
+			return 0, 0, 0, false
 		}
 	}
 	accountID, ok := positivePauseInteger(query.Get("account_id"))
 	if !ok {
 		accountUserPauseInvalid(c)
-		return
+		return 0, 0, 0, false
 	}
 	page, pageSize := int64(1), int64(20)
 	if values, present := query["page"]; present {
 		page, ok = positivePauseInteger(values[0])
 		if !ok {
 			accountUserPauseInvalid(c)
-			return
+			return 0, 0, 0, false
 		}
 	}
 	if values, present := query["page_size"]; present {
 		pageSize, ok = positivePauseInteger(values[0])
 		if !ok || pageSize > 100 {
 			accountUserPauseInvalid(c)
-			return
+			return 0, 0, 0, false
 		}
 	}
 	if page > int64(^uint(0)>>1) {
 		accountUserPauseInvalid(c)
-		return
+		return 0, 0, 0, false
 	}
-	result, err := h.accountUserPauses.List(c.Request.Context(), accountID, int(page), int(pageSize))
-	if response.ErrorFrom(c, err) {
-		return
-	}
-	response.Success(c, result)
+	return accountID, int(page), int(pageSize), true
 }
 
 func (h *OpsHandler) PauseAccountUser(c *gin.Context) {
@@ -114,26 +122,29 @@ func (h *OpsHandler) PauseAccountUser(c *gin.Context) {
 	if !decodeDispatchRequest(c, &request) {
 		return
 	}
-	if (len(request.UserID) == 0) == (len(request.Email) == 0) {
+	userID, email, valid := accountUserIdentity(request.UserID, request.Email)
+	if !valid {
 		accountUserPauseInvalid(c)
 		return
 	}
-	var userID int64
-	var email string
-	if len(request.UserID) > 0 {
-		if json.Unmarshal(request.UserID, &userID) != nil || userID <= 0 {
-			accountUserPauseInvalid(c)
-			return
-		}
-	}
-	if len(request.Email) > 0 {
-		if json.Unmarshal(request.Email, &email) != nil {
-			accountUserPauseInvalid(c)
-			return
-		}
-	}
 	result, err := h.accountUserPauses.Pause(c.Request.Context(), request.AccountID, userID, email, adminID)
 	h.accountUserPauseResponse(c, request.AccountID, userID, result, err)
+}
+
+func accountUserIdentity(rawID, rawEmail json.RawMessage) (int64, string, bool) {
+	if (len(rawID) == 0) == (len(rawEmail) == 0) {
+		return 0, "", false
+	}
+	var userID int64
+	var email string
+	if len(rawID) > 0 {
+		if json.Unmarshal(rawID, &userID) != nil || userID <= 0 {
+			return 0, "", false
+		}
+	} else if json.Unmarshal(rawEmail, &email) != nil {
+		return 0, "", false
+	}
+	return userID, email, true
 }
 
 func (h *OpsHandler) ResumeAccountUser(c *gin.Context) {

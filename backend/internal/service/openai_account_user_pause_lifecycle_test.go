@@ -84,11 +84,35 @@ func (c *pauseDispatchCache) RebindOpenAIDispatchSession(_ context.Context, reco
 	return nil
 }
 
+type dispatchWhitelistRepository struct {
+	*pauseRoutingRepository
+	AccountUserPolicyRepository
+}
+
+func (r dispatchWhitelistRepository) ExclusionReason(ctx context.Context, aid, uid int64) (string, error) {
+	excluded, err := r.IsPaused(ctx, aid, uid)
+	if excluded {
+		return AccountUserNotWhitelistedReason, err
+	}
+	return "", err
+}
+
 func TestAccountUserPauseManualDispatchChecksPreviewCreateAndEachItem(t *testing.T) {
+	testUserPolicyDispatch(t, AccountUserBlacklistedReason)
+}
+
+func TestAccountUserPolicyWhitelistDispatchChecksPreviewCreateAndEachItem(t *testing.T) {
+	testUserPolicyDispatch(t, AccountUserNotWhitelistedReason)
+}
+
+func testUserPolicyDispatch(t *testing.T, reason string) {
 	for _, phase := range []string{"preview", "create", "item"} {
 		t.Run(phase, func(t *testing.T) {
 			rules := &pauseRoutingRepository{paused: map[int64]map[int64]struct{}{42: {}}}
 			svc := pauseRoutingService(rules, pauseRoutingAccounts()[:2], false)
+			if reason == AccountUserNotWhitelistedReason {
+				svc.accountUserPauses = NewAccountUserPauseService(dispatchWhitelistRepository{pauseRoutingRepository: rules}, nil)
+			}
 			scope := OpenAIStickyScope{GroupID: 1, Hash: "fixture-session"}
 			cache := &pauseDispatchCache{dispatchPreviewCoverageCache: dispatchPreviewCoverageCache{scopes: []OpenAIStickyScope{scope}, snapshots: map[observedAccountSession]OpenAIStickySnapshot{{groupID: 1, hash: scope.Hash}: {AccountID: 1, OwnerID: 42, Supported: true}}}}
 			svc.cache = cache
@@ -103,7 +127,7 @@ func TestAccountUserPauseManualDispatchChecksPreviewCreateAndEachItem(t *testing
 			require.Len(t, preview.Targets, 1)
 			if phase == "preview" {
 				require.False(t, preview.Targets[0].Compatible)
-				require.Equal(t, "user_account_paused", preview.Targets[0].Reason)
+				require.Equal(t, reason, preview.Targets[0].Reason)
 				return
 			}
 			require.True(t, preview.Targets[0].Compatible)
@@ -117,11 +141,14 @@ func TestAccountUserPauseManualDispatchChecksPreviewCreateAndEachItem(t *testing
 				require.Error(t, err)
 				require.Nil(t, op)
 				require.Nil(t, cache.op)
+				if reason == AccountUserNotWhitelistedReason {
+					require.ErrorContains(t, err, "用户不在目标账号白名单")
+				}
 				return
 			}
 			require.NoError(t, err)
 			require.Equal(t, []bool{false}, cache.eligible)
-			require.Equal(t, "user_account_paused", op.Sessions[0].Reason)
+			require.Equal(t, reason, op.Sessions[0].Reason)
 			require.Equal(t, 0, op.Counts.Rebound)
 		})
 	}

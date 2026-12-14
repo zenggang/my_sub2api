@@ -135,6 +135,12 @@ func (h *OpsHandler) GetAccountSlotObservation(c *gin.Context) {
 		}
 	}
 	payload["pause_summary"] = pauses
+	// 旧摘要不能表达白名单。独立提供新摘要，读取失败时也不能展示成空黑名单。
+	policy := pauses.Policy
+	if policy == nil {
+		policy = &service.AccountUserPolicySummary{Available: false, Scope: service.AccountUserPauseScope}
+	}
+	payload["user_policy_summary"] = policy
 	if collectedAt != nil {
 		payload["timestamp"] = collectedAt.UTC()
 	}
