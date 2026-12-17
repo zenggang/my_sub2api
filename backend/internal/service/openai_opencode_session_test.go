@@ -226,9 +226,7 @@ func TestRememberOpenCodeInboundBodyRetainsOnlySessionHint(t *testing.T) {
 	body := []byte(`{"model":"gpt-5","prompt_cache_key":"conversation-42","input":"` + strings.Repeat("x", 2<<20) + `"}`)
 	rememberOpenCodeInboundBody(c, body)
 
-	remembered := openCodeInboundBodies(c)
-	require.Len(t, remembered, 1)
-	require.Less(t, len(remembered[0]), 256, "conversation correlation only retains the session hint")
+	require.Equal(t, openCodeSessionHint{"conversation-42", "prompt_cache_key"}, openCodeInboundHint(c))
 	headers := make(http.Header)
 	applyOpenCodeSessionHeader(c, account, "https://opencode.ai/zen/go/v1/messages", headers, []byte(`{"messages":[]}`))
 	require.Equal(t, "conversation-42", headers.Get(openCodeSessionHeader))
@@ -246,8 +244,8 @@ func TestRememberOpenCodeInboundBodyPreservesSessionFallback(t *testing.T) {
 }
 
 func TestOpenCodeSessionIDFromPayloadIgnoresEmptyBody(t *testing.T) {
-	require.Empty(t, openCodeSessionIDFromPayload(nil))
-	require.Empty(t, openCodeSessionIDFromPayload([]byte(`{"model":"gpt-5"}`)))
+	require.Empty(t, openCodeHintFromPayload(nil).id)
+	require.Empty(t, openCodeHintFromPayload([]byte(`{"model":"gpt-5"}`)).id)
 }
 
 func TestOpenCodeSessionForwardedByResponsesBuildersAfterAccountOverride(t *testing.T) {
@@ -523,9 +521,9 @@ func TestOpenCodeSessionForwardedByRawChatCompletionsAfterAccountOverride(t *tes
 	account := openCodeSessionTestAccount("https://opencode.ai/zen/v1")
 	c := newOpenCodeSessionTestContext(t, "conversation-789")
 
-	resp, err := svc.sendCCUpstreamRequest(
+	resp, _, err := svc.sendCCUpstreamRequest(
 		context.Background(), c, account,
-		"https://opencode.ai/zen/v1/chat/completions", []byte(`{"model":"gpt-5"}`),
+		"https://opencode.ai/zen/v1/chat/completions", "gpt-5", []byte(`{"model":"gpt-5"}`),
 		false, "token", "", "",
 	)
 	require.NoError(t, err)
@@ -616,7 +614,7 @@ func TestOpenCodeSessionHintBodyKeepsSupplementaryPlaneRunes(t *testing.T) {
 		t.Run(sessionID, func(t *testing.T) {
 			hint := openCodeSessionHintBody(sessionID)
 			require.True(t, json.Valid(hint), "hint must be valid JSON: %s", hint)
-			require.Equal(t, sessionID, openCodeSessionIDFromPayload(hint))
+			require.Equal(t, sessionID, openCodeHintFromPayload(hint).id)
 		})
 	}
 	require.Nil(t, openCodeSessionHintBody("   "))

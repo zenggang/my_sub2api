@@ -176,6 +176,10 @@ func (s *OpsSystemLogSink) shouldIndex(event *logger.LogEvent) bool {
 			component = fc
 		}
 	}
+	// 只索引已开启的 Go 缓存实验事件，以便按请求摘要与用量对账；不启用全量访问日志。
+	if component == openCodeCacheComponent && event.Message == openCodeCacheUsageEvent {
+		return true
+	}
 	if strings.Contains(component, "http.access") {
 		return s.persistAccessLogs.Load()
 	}

@@ -61,41 +61,31 @@ func NormalizeOpenCodeUserAgentVersion(version string) string {
 	return version
 }
 
-// 协议转换前保存会话提示，使转换后的请求仍能使用原始会话身份。
-// 提示只包含已校验的会话标识，请求中的文本和图片随原请求释放。
+type openCodeSessionHint struct {
+	id, source string
+}
+
+// 留下转换前已校验的值及来源，避免把 metadata 误记为 prompt_cache_key。
+// 只拷贝短标识，不能让一个字符串切片持有整段请求。
 func rememberOpenCodeInboundBody(c *gin.Context, body []byte) {
-	if c == nil || len(body) == 0 {
-		return
+	if c != nil && len(body) > 0 {
+		c.Set(openCodeInboundBodyContextKey, openCodeHintFromPayload(body))
 	}
-	sessionID := sanitizeSessionID(openCodeSessionIDFromPayload(body))
-	c.Set(openCodeInboundBodyContextKey, openCodeSessionHintBody(sessionID))
 }
 
 func rememberOpenCodeInboundSessionFromView(c *gin.Context, view openAIRequestView) {
-	if c == nil || len(view.body) == 0 {
-		return
+	if c != nil && len(view.body) > 0 {
+		c.Set(openCodeInboundBodyContextKey, openCodeBodyHint(view.PromptCacheKey, view.MetadataUserID))
 	}
-	raw := view.PromptCacheKey
-	if raw == "" {
-		raw = openCodeSessionIDFromMetadataUserID(view.MetadataUserID)
-	}
-	sessionID := sanitizeSessionID(raw)
-	c.Set(openCodeInboundBodyContextKey, openCodeSessionHintBody(sessionID))
 }
 
-func openCodeInboundBodies(c *gin.Context) [][]byte {
+func openCodeInboundHint(c *gin.Context) openCodeSessionHint {
 	if c == nil {
-		return nil
+		return openCodeSessionHint{}
 	}
-	raw, ok := c.Get(openCodeInboundBodyContextKey)
-	if !ok {
-		return nil
-	}
-	body, ok := raw.([]byte)
-	if !ok || len(body) == 0 {
-		return nil
-	}
-	return [][]byte{body}
+	raw, _ := c.Get(openCodeInboundBodyContextKey)
+	hint, _ := raw.(openCodeSessionHint)
+	return hint
 }
 
 // applyOpenCodeSessionHeader sets x-opencode-session on outbound inference
@@ -113,8 +103,14 @@ func applyOpenCodeSessionHeader(c *gin.Context, account *Account, targetURL stri
 		return
 	}
 
-	payloads := append(openCodeInboundBodies(c), bodies...)
-	sessionID := resolveOpenCodeSessionID(c, headers, shouldGenerateOpenCodeSession(account, targetURL), payloads...)
+	hint := resolveOpenCodeSession(c, headers, bodies...)
+	if hint.id == "" && shouldGenerateOpenCodeSession(account, targetURL) {
+		hint.id = uuid.NewString()
+	}
+	setOpenCodeSessionHeader(headers, hint.id)
+}
+
+func setOpenCodeSessionHeader(headers http.Header, sessionID string) {
 	if sessionID == "" {
 		return
 	}
@@ -194,45 +190,49 @@ func applyOpenCodeUpstreamUserAgent(account *Account, targetURL string, headers 
 	headers.Set("User-Agent", userAgent)
 }
 
-func resolveOpenCodeSessionID(c *gin.Context, headers http.Header, generate bool, bodies ...[]byte) string {
+// 只解析原有提示。只有确认所有来源都缺失后，Go 实验才可以替换随机兜底。
+func resolveOpenCodeSession(c *gin.Context, headers http.Header, bodies ...[]byte) openCodeSessionHint {
 	if c != nil && c.Request != nil {
-		if sessionID := sanitizeSessionID(c.GetHeader(openCodeSessionHeader)); sessionID != "" {
-			return sessionID
+		if id := sanitizeSessionID(c.GetHeader(openCodeSessionHeader)); id != "" {
+			return openCodeSessionHint{id, "explicit_header"}
 		}
-		if sessionID := sanitizeSessionID(explicitOpenAIHeaderSessionID(c)); sessionID != "" {
-			return sessionID
+		if id := sanitizeSessionID(explicitOpenAIHeaderSessionID(c)); id != "" {
+			return openCodeSessionHint{id, "explicit_header"}
 		}
-		if sessionID := sanitizeSessionID(ClaudeCodeSessionIDFromHeader(c)); sessionID != "" {
-			return sessionID
+		if id := ClaudeCodeSessionIDFromHeader(c); id != "" {
+			return openCodeSessionHint{id, "explicit_header"}
 		}
+	}
+	if hint := openCodeInboundHint(c); hint.id != "" {
+		return hint
 	}
 	for _, body := range bodies {
-		if sessionID := sanitizeSessionID(openCodeSessionIDFromPayload(body)); sessionID != "" {
-			return sessionID
+		if hint := openCodeHintFromPayload(body); hint.id != "" {
+			return hint
 		}
 	}
-	if sessionID := sanitizeSessionID(existingOpenCodeSessionHeader(headers)); sessionID != "" {
-		return sessionID
+	if id := sanitizeSessionID(existingOpenCodeSessionHeader(headers)); id != "" {
+		return openCodeSessionHint{id, "account_override"}
 	}
-	if generate {
-		return uuid.NewString()
-	}
-	return ""
+	return openCodeSessionHint{}
 }
 
-// openCodeSessionIDFromPayload reads the stable conversation id from documented
-// request-body fields. Kimi Code / OpenAI clients send prompt_cache_key on
-// Chat Completions and Responses; Anthropic clients send metadata.user_id on
-// Messages. Neither field changes model behavior.
-func openCodeSessionIDFromPayload(body []byte) string {
+func openCodeHintFromPayload(body []byte) openCodeSessionHint {
 	if len(body) == 0 {
-		return ""
+		return openCodeSessionHint{}
 	}
 	view := openAIRequestPayloadView(body)
-	if sessionID := strings.TrimSpace(view.Get("prompt_cache_key").String()); sessionID != "" {
-		return sessionID
+	if key := strings.TrimSpace(view.Get("prompt_cache_key").String()); key != "" {
+		return openCodeBodyHint(key, "")
 	}
-	return openCodeSessionIDFromMetadataUserID(view.Get("metadata.user_id").String())
+	return openCodeBodyHint("", view.Get("metadata.user_id").String())
+}
+
+func openCodeBodyHint(key, userID string) openCodeSessionHint {
+	if key != "" {
+		return openCodeSessionHint{strings.Clone(sanitizeSessionID(key)), "prompt_cache_key"}
+	}
+	return openCodeSessionHint{strings.Clone(sanitizeSessionID(openCodeSessionIDFromMetadataUserID(userID))), "metadata"}
 }
 
 func openCodeSessionIDFromMetadataUserID(userID string) string {

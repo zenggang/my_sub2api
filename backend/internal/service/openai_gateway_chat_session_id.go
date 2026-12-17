@@ -22,7 +22,7 @@ func applyOpenAIChatSessionIDHeader(c *gin.Context, account *Account, headers ht
 	if account == nil || !account.IsOpenAIApiKey() || !account.getExtraBool(OpenAIChatSessionIDExtraKey) {
 		return
 	}
-	clientSessionID := resolveOpenCodeSessionID(c, nil, false, append(openCodeInboundBodies(c), body)...)
+	clientSessionID := resolveOpenCodeSession(c, nil, body).id
 	sessionID := isolateOpenAIUpstreamSessionID(getAPIKeyIDFromContext(c), codexAccountIdentitySource(c, account), clientSessionID)
 	if sessionID != "" {
 		headers.Set(openAIChatSessionIDHeader, sessionID)

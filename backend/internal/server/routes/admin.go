@@ -618,6 +618,9 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		// 注册邮箱精确黑名单
 		adminSettings.GET("/registration-email-blacklist", h.Admin.Setting.GetRegistrationEmailBlacklist)
 		adminSettings.PUT("/registration-email-blacklist", h.Admin.Setting.UpdateRegistrationEmailBlacklist)
+		// OpenCode Go 会话缓存实验
+		adminSettings.GET("/opencode-go-cache", h.Admin.Setting.GetOpenCodeGoCacheSettings)
+		adminSettings.PUT("/opencode-go-cache", h.Admin.Setting.UpdateOpenCodeGoCacheSettings)
 		// 面板 API 限流配置
 		adminSettings.GET("/panel-rate-limit", h.Admin.Setting.GetPanelRateLimitSettings)
 		adminSettings.PUT("/panel-rate-limit", h.Admin.Setting.UpdatePanelRateLimitSettings)

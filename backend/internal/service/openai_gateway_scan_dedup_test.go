@@ -267,7 +267,7 @@ func TestRememberOpenCodeInboundSessionFromView(t *testing.T) {
 			rememberOpenCodeInboundBody(c1, raw)
 			rememberOpenCodeInboundSessionFromView(c2, newOpenAIRequestView(raw))
 
-			require.Equal(t, openCodeInboundBodies(c1), openCodeInboundBodies(c2))
+			require.Equal(t, openCodeInboundHint(c1), openCodeInboundHint(c2))
 		})
 	}
 }
