@@ -41,7 +41,7 @@ func TestOpenAIStickySpilloverWaitPlanCarriesAdmissionIntent(t *testing.T) {
 				scheduler := newDefaultOpenAIAccountScheduler(svc, newOpenAIAccountRuntimeStats())
 				selection, _, err = scheduler.Select(context.Background(), OpenAIAccountScheduleRequest{GroupID: &groupID, Platform: PlatformOpenAI, SessionHash: "spill", StickyAccountID: 1})
 			} else {
-				selection, err = svc.selectAccountWithLoadAwareness(context.Background(), &groupID, PlatformOpenAI, "spill", "", nil, false, "", false)
+				selection, err = svc.selectAccountWithLoadAwareness(context.Background(), &groupID, PlatformOpenAI, "spill", "", nil, false, "", false, OpenAIUpstreamTransportAny)
 			}
 			require.NoError(t, err)
 			require.NotNil(t, selection)
@@ -77,7 +77,7 @@ func TestOpenAIStickySpilloverImmediateCarriesProfitAdmissionIntent(t *testing.T
 				scheduler := newDefaultOpenAIAccountScheduler(svc, newOpenAIAccountRuntimeStats())
 				selection, _, err = scheduler.Select(ctx, OpenAIAccountScheduleRequest{GroupID: &groupID, Platform: PlatformOpenAI, SessionHash: "spill", StickyAccountID: 1})
 			} else {
-				selection, err = svc.selectAccountWithLoadAwareness(ctx, &groupID, PlatformOpenAI, "spill", "", nil, false, "", false)
+				selection, err = svc.selectAccountWithLoadAwareness(ctx, &groupID, PlatformOpenAI, "spill", "", nil, false, "", false, OpenAIUpstreamTransportAny)
 			}
 			require.NoError(t, err)
 			require.NotNil(t, selection)

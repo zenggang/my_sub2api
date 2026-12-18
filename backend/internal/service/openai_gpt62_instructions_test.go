@@ -81,20 +81,19 @@ func TestGPT62CacheableInstructionsForward(t *testing.T) {
 			require.Equal(t, "", gjson.GetBytes(upstream.lastBody, "instructions").String())
 			require.True(t, gjson.GetBytes(upstream.lastBody, "instructions").Exists())
 			input := gjson.GetBytes(upstream.lastBody, "input").Array()
-			require.NotEmpty(t, input)
-			require.Equal(t, "developer", input[0].Get("role").String())
-			require.Equal(t, defaultCodexSynthInstructions(tt.defaultModel), input[0].Get("content").String())
-			count := 0
-			for _, item := range input {
-				if item.Get("role").String() == "developer" && item.Get("content").String() == defaultCodexSynthInstructions(tt.defaultModel) {
-					count++
+			originalInput := gjson.Get(tt.body, "input")
+			if originalInput.IsArray() && len(originalInput.Array()) == 0 {
+				require.Empty(t, input)
+			} else {
+				require.Len(t, input, 2)
+				require.Equal(t, "developer", input[0].Get("role").String())
+				if originalInput.Get("0.role").String() == "developer" {
+					require.Equal(t, "Client rules.", input[0].Get("content").String())
+				} else {
+					require.Equal(t, defaultCodexSynthInstructions(tt.defaultModel), input[0].Get("content.0.text").String())
 				}
-			}
-			require.Equal(t, 1, count, "both forwarding passes must share a single default")
-			require.Equal(t, gjson.Get(tt.body, "input").IsArray() && len(gjson.Get(tt.body, "input").Array()) == 0,
-				len(input) == 1)
-			if len(input) > 1 {
-				require.Equal(t, "Hi", input[len(input)-1].Get("content").String())
+				require.Equal(t, "user", input[1].Get("role").String())
+				require.Equal(t, "Hi", input[1].Get("content").String())
 			}
 			echo := sseResponseInstructions(t, rec.Body.String(), "response.completed")
 			if original := gjson.Get(tt.body, "instructions"); original.Exists() {
@@ -127,19 +126,17 @@ func TestGPT62CacheableInstructionsPreservesExplicitAndSystemGuidance(t *testing
 			result, _, err := instructionsEchoForward(t, instructionsEchoOAuthAccount(false), upstream, string(encoded))
 			require.NoError(t, err)
 			require.NotNil(t, result)
-			offset := 1
 			if explicit {
-				offset = 0
 				require.Equal(t, body["instructions"], gjson.GetBytes(upstream.lastBody, "instructions").String())
 			} else {
 				require.Empty(t, gjson.GetBytes(upstream.lastBody, "instructions").String())
 			}
 			input := gjson.GetBytes(upstream.lastBody, "input").Array()
-			require.Len(t, input, 3+offset)
-			require.Equal(t, "developer", input[offset].Get("role").String())
-			require.Equal(t, "Keep this JSON guidance.", input[offset].Get("content").String())
-			require.Equal(t, "Client developer rules.", input[offset+1].Get("content").String())
-			require.Equal(t, "Hi", input[offset+2].Get("content").String())
+			require.Len(t, input, 3)
+			require.Equal(t, "developer", input[0].Get("role").String())
+			require.Equal(t, "Keep this JSON guidance.", input[0].Get("content").String())
+			require.Equal(t, "Client developer rules.", input[1].Get("content").String())
+			require.Equal(t, "Hi", input[2].Get("content").String())
 		})
 	}
 }
@@ -164,12 +161,12 @@ func TestGPT62CacheableInstructionsTransformReplayAndTools(t *testing.T) {
 	require.NoError(t, err)
 	input, ok := body["input"].([]any)
 	require.True(t, ok)
-	require.Len(t, input, 4)
-	systemMessage, ok := input[1].(map[string]any)
+	require.Len(t, input, 3)
+	systemMessage, ok := input[0].(map[string]any)
 	require.True(t, ok)
-	functionCall, ok := input[2].(map[string]any)
+	functionCall, ok := input[1].(map[string]any)
 	require.True(t, ok)
-	functionOutput, ok := input[3].(map[string]any)
+	functionOutput, ok := input[2].(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, "developer", systemMessage["role"])
 	require.Len(t, systemMessage["content"], 2)
@@ -206,17 +203,16 @@ func TestGPT62CacheableInstructionsPreservesSkipAndInvalidInput(t *testing.T) {
 	t.Run("invalid input is not discarded", func(t *testing.T) {
 		input := map[string]any{"invalid": "input"}
 		body := map[string]any{"input": input}
-		require.False(t, applyGPT62DefaultInstructions(body, "gpt-6.2-sol"))
+		require.True(t, applyCacheableCodexDefault(body, "gpt-6.2-sol"))
 		require.Equal(t, input, body["input"])
 	})
 }
 
 func TestGPT62CacheableInstructionsCompatibilityEntrypoints(t *testing.T) {
 	for _, tt := range []struct {
-		name        string
-		path        string
-		body        string
-		wantDefault bool
+		name string
+		path string
+		body string
 	}{
 		{
 			name: "Chat system", path: "/v1/chat/completions",
@@ -227,7 +223,7 @@ func TestGPT62CacheableInstructionsCompatibilityEntrypoints(t *testing.T) {
 			body: `{"model":"public-model","max_tokens":16,"stream":false,"system":"Client system rules.","messages":[{"role":"user","content":"Hi"}]}`,
 		},
 		{
-			name: "Responses shape through Chat", path: "/v1/chat/completions", wantDefault: true,
+			name: "Responses shape through Chat", path: "/v1/chat/completions",
 			body: `{"model":"public-model","stream":false,"input":[{"role":"system","content":"Client system rules."},{"role":"user","content":"Hi"}]}`,
 		},
 	} {
@@ -250,13 +246,8 @@ func TestGPT62CacheableInstructionsCompatibilityEntrypoints(t *testing.T) {
 			require.NotNil(t, result)
 			require.Empty(t, gjson.GetBytes(upstream.lastBody, "instructions").String())
 			input := gjson.GetBytes(upstream.lastBody, "input").Array()
-			offset := 0
-			if tt.wantDefault {
-				offset = 1
-				require.Equal(t, defaultCodexSynthInstructions("gpt-6.2-sol"), input[0].Get("content").String())
-			}
-			require.Equal(t, "developer", input[offset].Get("role").String())
-			require.Contains(t, input[offset].Get("content").Raw, "Client system rules.")
+			require.Equal(t, "developer", input[0].Get("role").String())
+			require.Contains(t, input[0].Get("content").Raw, "Client system rules.")
 			require.Equal(t, 1, strings.Count(string(upstream.lastBody), "Client system rules."))
 		})
 	}
@@ -268,7 +259,7 @@ func TestGPT62CacheableInstructionsKeepsImageBridgeSeparate(t *testing.T) {
 		"input": []any{map[string]any{"role": "user", "content": "Create an image."}},
 		"tools": []any{map[string]any{"type": "image_generation"}},
 	}
-	require.True(t, applyGPT62DefaultInstructions(body, "gpt-6.2-sol"))
+	require.True(t, applyCacheableCodexDefault(body, "gpt-6.2-sol"))
 	require.True(t, applyCodexImageGenerationBridgeInstructions(body))
 	result := applyCodexOAuthTransformWithOptions(body, codexOAuthTransformOptions{})
 	require.NoError(t, result.Error)
@@ -278,7 +269,7 @@ func TestGPT62CacheableInstructionsKeepsImageBridgeSeparate(t *testing.T) {
 	require.Len(t, input, 2)
 	message, ok := input[0].(map[string]any)
 	require.True(t, ok)
-	require.Equal(t, defaultCodexSynthInstructions("gpt-6.2-sol"), message["content"])
+	require.Equal(t, defaultCodexSynthInstructions("gpt-6.2-sol"), extractTextFromContent(message["content"]))
 }
 
 func TestGPT62CacheableInstructionsPreservesOtherRoutes(t *testing.T) {
